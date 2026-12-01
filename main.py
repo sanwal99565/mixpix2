@@ -916,6 +916,16 @@ def do_get_account(tid: int, chat_id: int):
     if not can_work(tid):
         tg.send_message(chat_id, "⛔ Aapko access nahi hai. Admin se approve karwao — /start bhejo.")
         return
+    # Pichhla task abhi admin approval ka wait kar raha hai → naya account mat do.
+    pend = get_pending_submission(tid)
+    if pend:
+        tg.send_message(
+            chat_id,
+            f"⏳ Aapka pichhla task (submission #{pend['id']}) admin approval ka wait kar raha hai.\n"
+            "Approve hone ke baad hi naya account milega — tab tak ruko.",
+            reply_markup=user_kb(tid),
+        )
+        return
     active = get_active_for_user(tid)
     if active:
         tg.send_message(
@@ -1197,6 +1207,15 @@ def do_report_problem(tid: int, chat_id: int):
     if not active:
         tg.send_message(chat_id, "Koi active account nahi. Pehle '📥 Get Account' dabao.",
                         reply_markup=user_kb(tid))
+        return
+    # Proof pending hai to pehle uska result aane do (warna account free hoke naya task shuru ho jata).
+    if get_pending_submission(tid):
+        tg.send_message(
+            chat_id,
+            "⏳ Aapka proof abhi admin ke paas review me hai. Pehle uska result aane do — "
+            "phir problem report karo.",
+            reply_markup=user_kb(tid),
+        )
         return
     uname = active["username"]
     if report_problem(uname, tid):
