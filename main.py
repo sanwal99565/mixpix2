@@ -45,6 +45,7 @@ import struct
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -151,19 +152,38 @@ class Telegram:
         self.file_base = f"https://api.telegram.org/file/bot{token}"
 
     # ---------- core ----------
-    def call(self, method: str, params: dict = None, timeout: int = 60):
+    # Transient network glitches (connection reset, timeout, DNS blip) par retry karo,
+    # taki ek hi network hiccup se update flow (jaise approve) na ruke.
+    # URLError/ConnectionResetError/TimeoutError sab OSError ke subclass hain.
+    _RETRYABLE = (urllib.error.URLError, ConnectionResetError, ConnectionError,
+                  TimeoutError, OSError)
+
+    def call(self, method: str, params: dict = None, timeout: int = 60, retries: int = 3):
         url = f"{self.base}/{method}"
         data = None
         headers = {}
         if params is not None:
             data = json.dumps(params).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-        if not res.get("ok"):
-            raise TelegramError(f"{method} failed: {res}")
-        return res.get("result")
+
+        last_err = None
+        for attempt in range(retries):
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                if not res.get("ok"):
+                    raise TelegramError(f"{method} failed: {res}")
+                return res.get("result")
+            except TelegramError:
+                raise  # API-level error (bad request etc.) — retry se fayda nahi
+            except self._RETRYABLE as e:
+                last_err = e
+                if attempt < retries - 1:
+                    time.sleep(0.8 * (2 ** attempt))  # 0.8s, 1.6s backoff
+                    continue
+                raise
+        raise last_err if last_err else TelegramError(f"{method} failed")
 
     # ---------- updates ----------
     def get_updates(self, offset=None, timeout: int = 30):
@@ -193,10 +213,12 @@ class Telegram:
             params["reply_markup"] = reply_markup
         try:
             return self.call("editMessageText", params)
-        except TelegramError:
+        except Exception:
             return None
 
     def answer_callback(self, callback_id, text: str = None, show_alert: bool = False):
+        # Ye purely cosmetic call hai (spinner band karna / toast) — ismein kabhi bhi
+        # exception na aaye, warna asli kaam (jaise approve → points) ruk jayega.
         params = {"callback_query_id": callback_id}
         if text:
             params["text"] = text
@@ -204,13 +226,13 @@ class Telegram:
             params["show_alert"] = True
         try:
             return self.call("answerCallbackQuery", params)
-        except TelegramError:
+        except Exception:
             return None
 
     def send_chat_action(self, chat_id, action: str = "typing"):
         try:
             return self.call("sendChatAction", {"chat_id": chat_id, "action": action})
-        except TelegramError:
+        except Exception:
             return None
 
     # ---------- files ----------
@@ -856,6 +878,7 @@ def admin_kb() -> dict:
          {"text": "💰 Wallets", "callback_data": "a:wallets"}],
         [{"text": "🗑 Clear All Tasks", "callback_data": "a:cleartasks"},
          {"text": "📤 Upload Help", "callback_data": "a:upload"}],
+        [{"text": "❓ Admin Help", "callback_data": "a:help"}],
     ]}
 
 
@@ -1378,6 +1401,45 @@ def do_upload_help(chat_id: int):
     )
 
 
+def do_admin_help(chat_id: int):
+    tg.send_message(
+        chat_id,
+        "🛠 <b>ADMIN HELP — saari commands</b>\n\n"
+        "<b>▸ Panel &amp; overview</b>\n"
+        "/admin  (ya /panel)  — button panel kholo\n"
+        "/stats  — total/available/working/done/error counts\n"
+        "/users  — saare users list (status ke saath)\n"
+        "/ahelp  — yahi help dobara\n\n"
+        "<b>▸ Accounts</b>\n"
+        "/upload  — accounts add karne ka tareeka (txt file ya paste)\n"
+        "/get  — done accounts ki .txt file\n"
+        "/errors  — problem accounts ki .txt file\n"
+        "/release &lt;telegram_id&gt;  — user ke accounts wapas available karo\n\n"
+        "<b>▸ Users approve/remove</b>\n"
+        "/adduser &lt;telegram_id&gt;  — user ko access do\n"
+        "/removeuser &lt;telegram_id&gt;  — user hatao\n"
+        "(naya user /start kare to Approve/Reject buttons khud aate hain)\n\n"
+        "<b>▸ Points &amp; wallet</b>\n"
+        "/setpoints &lt;n&gt;  — ek approved task = kitne points (default 1)\n"
+        "/setrate &lt;₹&gt;  — 1 point = kitne rupaye (default ₹1)\n"
+        "/points  (ya /settings)  — abhi ke settings dekho\n"
+        "/wallets  — top wallets (points × ₹)\n"
+        "/wallet &lt;telegram_id&gt;  — kisi ek user ka wallet + history\n\n"
+        "<b>▸ Tasks clear</b>\n"
+        "/cleartasks  — saare accounts/tasks delete (users &amp; wallet SAFE)\n"
+        "   → confirm karne ke liye: <code>/cleartasks yes</code>\n\n"
+        "<b>📌 Proof approve karna (points ka flow)</b>\n"
+        "1) User kaam karke <b>✅ Task Done</b> dabata hai\n"
+        "2) Phir screenshot bhejta hai\n"
+        "3) Aapko wahi screenshot <b>✅ Approve / ❌ Reject</b> buttons ke saath aata hai\n"
+        "4) <b>Approve</b> → account done + user ke wallet me points add\n"
+        "   <b>Reject</b> → account user ke paas hi rehta hai (dobara try kar sakta hai)\n\n"
+        "Tip: har command bina slash ke button se bhi milti hai — /admin dabao.",
+        parse_mode="HTML",
+        reply_markup=admin_kb(),
+    )
+
+
 # ---------- routing ----------
 def handle_message(msg: dict):
     chat = msg.get("chat", {})
@@ -1468,6 +1530,9 @@ def handle_message(msg: dict):
         if cmd == "/upload":
             do_upload_help(tid)
             return
+        if cmd in ("/help", "/ahelp", "/adminhelp"):
+            do_admin_help(tid)
+            return
         if cmd in ("/cleartasks", "/resettasks", "/clearall"):
             do_clear_tasks(tid, confirm=(len(args) > 0 and args[0].lower() in ("yes", "confirm", "ok")))
             return
@@ -1538,7 +1603,8 @@ def on_start(tid: int, frm: dict):
         tg.send_message(tid, "🛠 Admin Panel\n"
                              "/stats /get /errors /users /wallets /upload\n"
                              "/setpoints <n>  /setrate <₹>  /adduser <id>  /release <id>\n"
-                             "/cleartasks  → saare tasks delete (confirm ke saath)",
+                             "/cleartasks  → saare tasks delete (confirm ke saath)\n"
+                             "❓ Poori help: /ahelp",
                         reply_markup=admin_kb())
         return
     if can_work(tid):
@@ -1674,6 +1740,9 @@ def handle_callback(cb: dict):
         elif action == "upload":
             tg.answer_callback(cb_id)
             do_upload_help(chat_id)
+        elif action == "help":
+            tg.answer_callback(cb_id)
+            do_admin_help(chat_id)
         elif action in ("approve", "reject"):
             uid = int(parts[2])
             if action == "approve":
