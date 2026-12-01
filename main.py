@@ -15,13 +15,23 @@ SETUP (ek baar):
 
 Flow:
   ADMIN : /admin panel → txt file bhejkar accounts add, /stats, /get (done txt),
-          /errors (problem txt), /users, /adduser <id>, /removeuser <id>, /release <id>
+          /errors (problem txt), /users, /adduser <id>, /removeuser <id>, /release <id>,
+          proof approve/reject, /setpoints <n>, /setrate <₹>, /wallets,
+          /cleartasks (saare tasks/accounts delete — confirm ke saath)
   USER  : /start → (admin approve karega) → "Get Account" → id+pass (copy) →
-          "Get OTP" (jab chahe, task done hone tak) → "Task Done" → next account
+          "Get OTP" (jab chahe, task done hone tak) → "Task Done" → screenshot (proof)
+          bhejo → admin approve karega → wallet me points add → next account
           ("Problem" dabane par account admin ko submit ho jata hai)
 
+WALLET / POINTS:
+  Har account par user kaam karke "✅ Task Done" dabata hai, phir kaam ka screenshot
+  bhejta hai. Bot wo screenshot admin ko Approve/Reject buttons ke saath bhejta hai.
+  Admin "✅ Approve" kare to hi account done hota hai aur user ke wallet me points
+  add hote hain (per-task points aur ₹ rate admin set karta hai: /setpoints , /setrate).
+
 Sab kuch ek hi file: config + TOTP + Telegram API + SQLite storage + bot logic.
-Sirf Python stdlib use hoti hai (urllib, sqlite3, hmac...) — koi pip install nahi.
+Dependencies: python-dotenv (.env ke liye) — `pip install -r profbot/requirements.txt`
+Baaki sab Python standard library (urllib, sqlite3, hmac...) hai.
 """
 import base64
 import hashlib
@@ -44,9 +54,16 @@ from pathlib import Path
 # ================== CONFIG ==================
 BASE_DIR = Path(__file__).resolve().parent
 
+# --- .env loading ---
+# python-dotenv mile to wahi use karo, warna built-in chhota loader (fallback).
+try:
+    from dotenv import load_dotenv as _dotenv_load
+except ImportError:
+    _dotenv_load = None
+
 
 def _load_env_file(path: Path):
-    """Chhota .env loader (koi dependency nahi). Jo pehle se set ho use override nahi karta."""
+    """Fallback .env loader (jab python-dotenv install na ho). Pehle se set env override nahi."""
     if not path.exists():
         return
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -60,10 +77,17 @@ def _load_env_file(path: Path):
             os.environ[k] = v
 
 
-# .env dhoondo — profbot/.env aur project root .env (dono optional).
-# Hosting par seedhe platform ke env vars (BOT_TOKEN, ADMIN_IDS) set kar dena.
-_load_env_file(BASE_DIR / ".env")
-_load_env_file(BASE_DIR.parent / ".env")
+def load_env():
+    """profbot/.env aur project root .env dono load karo (existing env vars override nahi)."""
+    for p in (BASE_DIR / ".env", BASE_DIR.parent / ".env"):
+        if _dotenv_load:
+            _dotenv_load(p)          # default: existing env vars ko override nahi karta
+        else:
+            _load_env_file(p)
+
+
+# Hosting par seedhe platform ke env vars (BOT_TOKEN, ADMIN_IDS) bhi set kar sakte ho.
+load_env()
 
 # Naya bot token (BotFather) — .env / env var se
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -231,6 +255,23 @@ class Telegram:
             raise TelegramError(f"sendDocument failed: {res}")
         return res.get("result")
 
+    # ---------- forward by file_id (koi upload nahi — Telegram ka file_id reuse) ----------
+    def send_photo(self, chat_id, photo: str, caption: str = None, reply_markup: dict = None):
+        params = {"chat_id": chat_id, "photo": photo}
+        if caption:
+            params["caption"] = caption[:1024]
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        return self.call("sendPhoto", params)
+
+    def send_document_by_id(self, chat_id, document: str, caption: str = None, reply_markup: dict = None):
+        params = {"chat_id": chat_id, "document": document}
+        if caption:
+            params["caption"] = caption[:1024]
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        return self.call("sendDocument", params)
+
 
 tg = Telegram(BOT_TOKEN)
 
@@ -292,8 +333,48 @@ def db_init():
 
             CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
             CREATE INDEX IF NOT EXISTS idx_accounts_assigned ON accounts(assigned_to);
+
+            -- ---- proof-of-work (screenshot) submissions ----
+            CREATE TABLE IF NOT EXISTS submissions (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER,
+                account_id  INTEGER,
+                username    TEXT,
+                file_id     TEXT,
+                kind        TEXT DEFAULT 'photo',
+                status      TEXT DEFAULT 'pending',
+                points      INTEGER DEFAULT 0,
+                reason      TEXT,
+                created_at  TEXT,
+                reviewed_at TEXT,
+                reviewed_by INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_sub_status ON submissions(status);
+            CREATE INDEX IF NOT EXISTS idx_sub_user ON submissions(user_id);
+
+            -- ---- wallet ledger (har point movement ka record) ----
+            CREATE TABLE IF NOT EXISTS wallet_log (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id       INTEGER,
+                delta         INTEGER,
+                reason        TEXT,
+                submission_id INTEGER,
+                at            TEXT
+            );
+
+            -- ---- settings (points_per_task, rupee_per_point ...) ----
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT
+            );
             """
         )
+        # purane DB par naye columns (migration)
+        ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+        if "points" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN points INTEGER DEFAULT 0")
+        if "await_proof" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN await_proof INTEGER DEFAULT 0")
 
 
 # ---------- users ----------
@@ -347,6 +428,124 @@ def list_users():
     with _conn() as c:
         rows = c.execute("SELECT * FROM users ORDER BY approved DESC, added_at").fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------- settings ----------
+DEFAULT_POINTS_PER_TASK = 1
+DEFAULT_RUPEE_PER_POINT = 1.0
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with _conn() as c:
+        r = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else default
+
+
+def set_setting(key: str, value):
+    with _db_lock, _conn() as c:
+        c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, str(value)))
+
+
+def points_per_task() -> int:
+    """Ek approved task par kitne points — admin set karta hai (/setpoints)."""
+    try:
+        return max(0, int(float(get_setting("points_per_task", DEFAULT_POINTS_PER_TASK))))
+    except (TypeError, ValueError):
+        return DEFAULT_POINTS_PER_TASK
+
+
+def rupee_per_point() -> float:
+    """1 point = kitne rupees — admin set karta hai (/setrate)."""
+    try:
+        return float(get_setting("rupee_per_point", DEFAULT_RUPEE_PER_POINT))
+    except (TypeError, ValueError):
+        return DEFAULT_RUPEE_PER_POINT
+
+
+# ---------- wallet ----------
+def get_points(tid: int) -> int:
+    with _conn() as c:
+        r = c.execute("SELECT points FROM users WHERE telegram_id=?", (tid,)).fetchone()
+        return int(r["points"] or 0) if r else 0
+
+
+def add_points(tid: int, delta: int, reason: str = "", submission_id: int = None) -> int:
+    """Points add (+) / minus (-) karo, ledger me entry, naya balance return."""
+    with _db_lock, _conn() as c:
+        cur = c.execute("UPDATE users SET points=COALESCE(points,0)+? WHERE telegram_id=?", (delta, tid))
+        if cur.rowcount == 0:
+            c.execute("INSERT INTO users(telegram_id, approved, points, added_at) VALUES(?,1,?,?)",
+                      (tid, delta, now_str()))
+        c.execute("INSERT INTO wallet_log(user_id, delta, reason, submission_id, at) VALUES(?,?,?,?,?)",
+                  (tid, delta, reason, submission_id, now_str()))
+        r = c.execute("SELECT points FROM users WHERE telegram_id=?", (tid,)).fetchone()
+        return int(r["points"] or 0)
+
+
+def wallet_history(tid: int, limit: int = 10) -> list:
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM wallet_log WHERE user_id=? ORDER BY id DESC LIMIT ?",
+                         (tid, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def top_wallets() -> list:
+    """[(telegram_id, username, first_name, points), ...] — points wale users."""
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT telegram_id, username, first_name, COALESCE(points,0) AS p FROM users "
+            "WHERE COALESCE(points,0) <> 0 ORDER BY p DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------- submissions (proof of task completion) ----------
+def set_await_proof(tid: int, on: bool):
+    """User se screenshot ka wait kar rahe hain?"""
+    with _db_lock, _conn() as c:
+        c.execute("UPDATE users SET await_proof=? WHERE telegram_id=?", (1 if on else 0, tid))
+
+
+def is_awaiting_proof(tid: int) -> bool:
+    with _conn() as c:
+        r = c.execute("SELECT await_proof FROM users WHERE telegram_id=?", (tid,)).fetchone()
+        return bool(r and r["await_proof"])
+
+
+def create_submission(tid: int, acc: dict, file_id: str, kind: str = "photo") -> int:
+    with _db_lock, _conn() as c:
+        cur = c.execute(
+            "INSERT INTO submissions(user_id, account_id, username, file_id, kind, status, created_at) "
+            "VALUES(?,?,?,?,?, 'pending', ?)",
+            (tid, acc.get("id"), acc.get("username", ""), file_id, kind, now_str()),
+        )
+        return int(cur.lastrowid)
+
+
+def get_submission(sid: int):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone()
+        return dict(r) if r else None
+
+
+def get_pending_submission(tid: int):
+    with _conn() as c:
+        r = c.execute(
+            "SELECT * FROM submissions WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        return dict(r) if r else None
+
+
+def review_submission(sid: int, status: str, reviewer: int, points: int = 0, reason: str = "") -> bool:
+    """Sirf pending submission review ho sakti hai (double-approve se bachao)."""
+    with _db_lock, _conn() as c:
+        cur = c.execute(
+            "UPDATE submissions SET status=?, points=?, reason=?, reviewed_at=?, reviewed_by=? "
+            "WHERE id=? AND status='pending'",
+            (status, points, reason, now_str(), reviewer, sid),
+        )
+        return cur.rowcount > 0
 
 
 # ---------- accounts ----------
@@ -477,6 +676,19 @@ def archive_done() -> int:
     with _db_lock, _conn() as c:
         cur = c.execute("UPDATE accounts SET status='archived' WHERE status='done'")
         return cur.rowcount
+
+
+def clear_all_accounts() -> dict:
+    """Saare tasks/accounts delete (kisi bhi status me ho) + pending proofs.
+    Users, wallets (points) aur settings safe rehte hain."""
+    with _db_lock, _conn() as c:
+        counts = {r["status"]: r["n"] for r in
+                  c.execute("SELECT status, COUNT(*) n FROM accounts GROUP BY status").fetchall()}
+        total = sum(counts.values())
+        c.execute("DELETE FROM accounts")
+        pend = c.execute("DELETE FROM submissions WHERE status='pending'").rowcount
+        c.execute("UPDATE users SET await_proof=0")     # screenshot-wait flag clear
+        return {"counts": counts, "total": total, "pending_subs": pend}
 
 
 def per_user_done() -> list:
@@ -630,6 +842,7 @@ def user_kb(tid: int) -> dict:
     else:
         rows.append([{"text": "📥 Get Account", "callback_data": "u:get"}])
         rows.append([{"text": "👤 My Account", "callback_data": "u:myacc"}])
+    rows.append([{"text": "💰 Wallet", "callback_data": "u:wallet"}])
     return {"inline_keyboard": rows}
 
 
@@ -639,7 +852,10 @@ def admin_kb() -> dict:
          {"text": "⬇️ Get Done", "callback_data": "a:get"}],
         [{"text": "⚠️ Get Problems", "callback_data": "a:errors"},
          {"text": "👥 Users", "callback_data": "a:users"}],
-        [{"text": "📤 Upload Help", "callback_data": "a:upload"}],
+        [{"text": "🪙 Points Setup", "callback_data": "a:points"},
+         {"text": "💰 Wallets", "callback_data": "a:wallets"}],
+        [{"text": "🗑 Clear All Tasks", "callback_data": "a:cleartasks"},
+         {"text": "📤 Upload Help", "callback_data": "a:upload"}],
     ]}
 
 
@@ -730,24 +946,226 @@ def do_otp(tid: int, chat_id: int):
 
 
 def do_done(tid: int, chat_id: int):
+    """Task Done → pehle kaam ka screenshot (proof) mangwao; admin approve karega."""
     active = get_active_for_user(tid)
     if not active:
         tg.send_message(chat_id, "Koi active account nahi. Pehle '📥 Get Account' dabao.",
                         reply_markup=user_kb(tid))
         return
-    uname = active["username"]
-    if mark_done(uname, tid):
+    pend = get_pending_submission(tid)
+    if pend:
         tg.send_message(
             chat_id,
-            f"✅ @{uname} done mark ho gaya!\n\n"
-            "Ab is account ka aapka access khatam — ID/pass/OTP band.\n"
-            "Naya account lene ke liye '📥 Get Account' dabao.",
+            f"⏳ Aapka proof (submission #{pend['id']}) admin ke paas review me hai.\n"
+            "Approve hone par points wallet me add ho jayenge.",
             reply_markup=user_kb(tid),
         )
-        notify_admins(f"✅ @{uname} → done by {name_of(get_user(tid))} ({tid})")
-    else:
-        tg.send_message(chat_id, "⚠️ Done mark nahi ho paaya (account assigned nahi hai?).",
+        return
+    set_await_proof(tid, True)
+    tg.send_message(
+        chat_id,
+        "📸 Proof bhejo\n\n"
+        f"@{esc(active['username'])} ka final screenshot abhi bhej do "
+        "(photo ke roop me, ya image file).\n"
+        "Admin verify karke approve karega — phir wallet me points add honge.",
+        reply_markup={"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "u:cancelproof"}]]},
+        parse_mode="HTML",
+    )
+
+
+def do_cancel_proof(tid: int, chat_id: int):
+    set_await_proof(tid, False)
+    tg.send_message(chat_id, "❌ Proof submit cancel kar diya.", reply_markup=user_kb(tid))
+
+
+def handle_proof_message(tid: int, chat_id: int, msg: dict) -> bool:
+    """User ka screenshot → submission banao + admin ko Approve/Reject buttons bhejo.
+    True = message yahin handle ho gaya."""
+    if not is_awaiting_proof(tid):
+        return False
+
+    file_id, kind, label = None, "", ""
+    if msg.get("photo"):
+        file_id = msg["photo"][-1]["file_id"]       # sabse bada size
+        kind, label = "photo", "🖼 Photo"
+    elif msg.get("document"):
+        doc = msg["document"]
+        if (doc.get("mime_type") or "").startswith("image/"):
+            file_id = doc["file_id"]
+            kind, label = "document", f"📎 {doc.get('file_name') or 'image'}"
+        else:
+            tg.send_message(chat_id, "⚠️ Ye image nahi hai. Screenshot photo ke roop me bhejo.",
+                            reply_markup=user_kb(tid))
+            return True
+
+    if not file_id:
+        return False
+
+    active = get_active_for_user(tid)
+    if not active:
+        set_await_proof(tid, False)
+        tg.send_message(chat_id, "⚠️ Koi active account nahi mila — proof submit nahi hua.",
                         reply_markup=user_kb(tid))
+        return True
+    if get_pending_submission(tid):
+        set_await_proof(tid, False)
+        tg.send_message(chat_id, "⏳ Aapka pichhla proof abhi review me hai. Uske result ka wait karo.",
+                        reply_markup=user_kb(tid))
+        return True
+
+    sid = create_submission(tid, active, file_id, kind)
+    set_await_proof(tid, False)
+
+    pts = points_per_task()
+    rate = rupee_per_point()
+    cap = (f"🧾 Task completion proof  #{sid}\n"
+           f"👤 User: {name_of(get_user(tid))} ({tid})\n"
+           f"🎯 Account: @{active['username']}\n"
+           f"🖼 Type: {label}\n"
+           f"🕒 {now_str()}\n\n"
+           f"Approve karne par user ko +{pts} points ({pts * rate:g} ₹) milenge.")
+    kb = {"inline_keyboard": [[
+        {"text": "✅ Approve", "callback_data": f"a:oktask:{sid}"},
+        {"text": "❌ Reject", "callback_data": f"a:notask:{sid}"},
+    ]]}
+    sent = 0
+    for aid in ADMIN_IDS:
+        try:
+            if kind == "photo":
+                tg.send_photo(aid, file_id, caption=cap, reply_markup=kb)
+            else:
+                tg.send_document_by_id(aid, file_id, caption=cap, reply_markup=kb)
+            sent += 1
+        except Exception as e:
+            print(f"[!] proof forward fail ({aid}): {e}")
+            try:
+                tg.send_message(aid, cap, reply_markup=kb)
+                sent += 1
+            except Exception as e2:
+                print(f"[!] admin text fallback fail ({aid}): {e2}")
+
+    tg.send_message(
+        chat_id,
+        f"📨 Proof admin ko bhej diya (submission #{sid}).\n"
+        + ("Approve hote hi points wallet me aa jayenge." if sent else
+           "⚠️ Admin ko bhejne me dikkat aayi — admin se sampark karo."),
+        reply_markup=user_kb(tid),
+    )
+    return True
+
+
+def do_review_submission(admin_id: int, chat_id: int, sid: int, approve: bool,
+                         message_id=None, reason: str = ""):
+    """Admin ne proof approve/reject kiya → wallet points + account status."""
+    sub = get_submission(sid)
+    if not sub:
+        tg.send_message(chat_id, f"[!] Submission #{sid} nahi mila.", reply_markup=admin_kb())
+        return
+    if sub["status"] != "pending":
+        tg.send_message(chat_id, f"ℹ️ Submission #{sid} already {sub['status']} hai.",
+                        reply_markup=admin_kb())
+        return
+
+    uid = int(sub["user_id"])
+    uname = sub["username"] or "?"
+
+    if approve:
+        pts = points_per_task()
+        if not review_submission(sid, "approved", admin_id, points=pts):
+            tg.send_message(chat_id, f"ℹ️ #{sid} already review ho chuka.", reply_markup=admin_kb())
+            return
+        mark_done(uname, uid)                       # account done + user ka access band
+        bal = add_points(uid, pts, reason=f"Task approved (submission #{sid})", submission_id=sid)
+        if message_id:
+            tg.edit_message_text(chat_id, message_id,
+                                 f"✅ Approved — submission #{sid}\n"
+                                 f"🎯 @{uname}  👤 {uid}\n"
+                                 f"🪙 +{pts} points → balance {bal}",
+                                 reply_markup={"inline_keyboard": []})
+        try:
+            tg.send_message(
+                uid,
+                f"✅ Task approved!\n\n"
+                f"🎯 @{esc(uname)}\n"
+                f"🪙 +{pts} points\n"
+                f"💼 Wallet: {bal} points (₹{bal * rupee_per_point():g})\n\n"
+                "Next account lene ke liye '📥 Get Account' dabao.",
+                reply_markup=user_kb(uid),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            print(f"[!] user notify fail ({uid}): {e}")
+    else:
+        if not review_submission(sid, "rejected", admin_id, reason=reason):
+            tg.send_message(chat_id, f"ℹ️ #{sid} already review ho chuka.", reply_markup=admin_kb())
+            return
+        if message_id:
+            tg.edit_message_text(chat_id, message_id,
+                                 f"❌ Rejected — submission #{sid}\n🎯 @{uname}  👤 {uid}",
+                                 reply_markup={"inline_keyboard": []})
+        try:
+            tg.send_message(
+                uid,
+                f"❌ Proof reject ho gaya (submission #{sid}).\n\n"
+                "Sahi screenshot (final profile / reels screen) dobara bhejne ke liye "
+                "'✅ Task Done' dabao — account abhi aapke paas hi hai.",
+                reply_markup=user_kb(uid),
+            )
+        except Exception as e:
+            print(f"[!] user notify fail ({uid}): {e}")
+
+
+def do_wallet(tid: int, chat_id: int):
+    """User ka wallet — points + ₹ value + recent entries."""
+    pts = get_points(tid)
+    rate = rupee_per_point()
+    hist = wallet_history(tid, 10)
+    lines = [
+        f"💰 Wallet — {name_of(get_user(tid))}",
+        f"🪙 Points: {pts}",
+        f"💵 Value: ₹{pts * rate:g}   (1 point = ₹{rate:g})",
+    ]
+    if hist:
+        lines.append("")
+        lines.append("📜 Recent:")
+        for h in hist:
+            d = int(h["delta"] or 0)
+            lines.append(f"  {'+' if d >= 0 else ''}{d}  {h['reason'] or ''}  ({h['at']})")
+    tg.send_message(chat_id, "\n".join(lines),
+                    reply_markup=admin_kb() if is_admin(tid) else user_kb(tid))
+
+
+def do_points_setup(chat_id: int):
+    """Admin: abhi ka points/rate config + kaise badle."""
+    pts = points_per_task()
+    rate = rupee_per_point()
+    tg.send_message(
+        chat_id,
+        "🪙 Points Setup\n\n"
+        f"• Per task points: {pts}\n"
+        f"• 1 point = ₹{rate:g}\n\n"
+        "Badalne ke liye:\n"
+        "  /setpoints <n>   → ek approved task par kitne points\n"
+        "  /setrate <₹>     → 1 point kitne rupaye\n\n"
+        "User ko points tabhi milte hain jab aap uska screenshot proof Approve karo.",
+        reply_markup=admin_kb(),
+    )
+
+
+def do_wallets(chat_id: int):
+    """Admin: kis user ke wallet me kitne points."""
+    rows = top_wallets()
+    if not rows:
+        tg.send_message(chat_id, "💰 Abhi kisi ke paas points nahi hain.", reply_markup=admin_kb())
+        return
+    rate = rupee_per_point()
+    lines = ["💰 WALLETS", ""]
+    for r in rows:
+        p = int(r["p"] or 0)
+        lines.append(f"• {r['username'] or r['first_name'] or r['telegram_id']} "
+                     f"({r['telegram_id']}) → {p} points (₹{p * rate:g})")
+    lines.append(f"\n1 point = ₹{rate:g} | per task = {points_per_task()} points")
+    tg.send_message(chat_id, "\n".join(lines), reply_markup=admin_kb())
 
 
 def do_report_problem(tid: int, chat_id: int):
@@ -896,9 +1314,48 @@ def do_users(chat_id: int):
         tid = u["telegram_id"]
         mark = "✅" if u["approved"] else "⏳"
         tag = " (admin)" if is_admin(tid) else ""
-        lines.append(f"{mark} {name_of(u)} — {tid}{tag}\n     completed: {per.get(tid, 0)}")
+        lines.append(f"{mark} {name_of(u)} — {tid}{tag}\n"
+                     f"     completed: {per.get(tid, 0)} | 🪙 points: {int(u.get('points') or 0)}")
     lines.append("\n✅ = approved, ⏳ = pending")
     tg.send_message(chat_id, "\n".join(lines), reply_markup=admin_kb())
+
+
+def do_clear_tasks(chat_id: int, confirm: bool = False):
+    """Admin: saare tasks/accounts ek saath hata do (confirm ke baad)."""
+    s = stats()
+    if not confirm:
+        if s["total"] == 0:
+            tg.send_message(chat_id, "📭 Abhi koi task/account hi nahi hai.", reply_markup=admin_kb())
+            return
+        tg.send_message(
+            chat_id,
+            "🗑 Clear All Tasks\n\n"
+            f"📦 Total: {s['total']}\n"
+            f"📥 Available: {s['available']}\n"
+            f"🔄 In-progress: {s['assigned']}\n"
+            f"✅ Done: {s['done']}\n"
+            f"⚠️ Problems: {s['error']}\n"
+            f"🗄 Archived: {s['archived']}\n\n"
+            "Sab accounts (kisi bhi status ke) delete ho jayenge aur pending proofs bhi.\n"
+            "⚠️ Users, wallets/points aur settings safe rahenge.\n\n"
+            "Pakka?",
+            reply_markup={"inline_keyboard": [[
+                {"text": "🗑 Haan, sab delete karo", "callback_data": "a:cleartasks2"},
+                {"text": "❌ Cancel", "callback_data": "a:cancel"},
+            ]]},
+        )
+        return
+
+    res = clear_all_accounts()
+    parts = " | ".join(f"{k}: {v}" for k, v in sorted(res["counts"].items())) or "0"
+    tg.send_message(
+        chat_id,
+        f"🗑 Clear ho gaya\n\n"
+        f"🗑 Accounts deleted: {res['total']}  ({parts})\n"
+        f"🧾 Pending proofs hataye: {res['pending_subs']}\n\n"
+        "Ab naye accounts upload karo (/upload).",
+        reply_markup=admin_kb(),
+    )
 
 
 def do_upload_help(chat_id: int):
@@ -929,6 +1386,11 @@ def handle_message(msg: dict):
         return
     frm = msg.get("from", {})
     upsert_user(tid, frm.get("username", ""), frm.get("first_name", ""))
+
+    # user ka proof (screenshot) → submission + admin approval buttons
+    if (msg.get("photo") or msg.get("document")) and is_awaiting_proof(tid):
+        if handle_proof_message(tid, tid, msg):
+            return
 
     # admin sends a txt file → ingest accounts
     if msg.get("document"):
@@ -965,8 +1427,49 @@ def handle_message(msg: dict):
         if cmd == "/users":
             do_users(tid)
             return
+        if cmd == "/setpoints":
+            if not args:
+                tg.send_message(tid, "Usage: /setpoints <n>   (ek approved task par kitne points)")
+                return
+            try:
+                n = max(0, int(float(args[0])))
+            except ValueError:
+                tg.send_message(tid, "⚠️ Number do, jaise: /setpoints 2")
+                return
+            set_setting("points_per_task", n)
+            tg.send_message(tid, f"✅ Ab har approved task par {n} points milenge.", reply_markup=admin_kb())
+            return
+        if cmd == "/setrate":
+            if not args:
+                tg.send_message(tid, "Usage: /setrate <₹>   (1 point kitne rupaye)")
+                return
+            try:
+                r = float(args[0])
+            except ValueError:
+                tg.send_message(tid, "⚠️ Rate do, jaise: /setrate 1")
+                return
+            set_setting("rupee_per_point", r)
+            tg.send_message(tid, f"✅ Ab 1 point = ₹{r:g}", reply_markup=admin_kb())
+            return
+        if cmd in ("/points", "/settings"):
+            do_points_setup(tid)
+            return
+        if cmd == "/wallets":
+            do_wallets(tid)
+            return
+        if cmd == "/wallet" and args:
+            try:
+                uid = int(args[0])
+            except ValueError:
+                tg.send_message(tid, "Usage: /wallet <telegram_id>")
+                return
+            do_wallet(uid, tid)
+            return
         if cmd == "/upload":
             do_upload_help(tid)
+            return
+        if cmd in ("/cleartasks", "/resettasks", "/clearall"):
+            do_clear_tasks(tid, confirm=(len(args) > 0 and args[0].lower() in ("yes", "confirm", "ok")))
             return
         if cmd == "/adduser" and args:
             try:
@@ -1016,6 +1519,9 @@ def handle_message(msg: dict):
     if cmd == "/done":
         do_done(tid, tid)
         return
+    if cmd == "/wallet":
+        do_wallet(tid, tid)
+        return
     if cmd in ("/myaccount", "/my"):
         do_my_account(tid, tid)
         return
@@ -1029,7 +1535,10 @@ def handle_message(msg: dict):
 
 def on_start(tid: int, frm: dict):
     if is_admin(tid):
-        tg.send_message(tid, "🛠 Admin Panel\n/stats /get /errors /users /adduser <id> /upload",
+        tg.send_message(tid, "🛠 Admin Panel\n"
+                             "/stats /get /errors /users /wallets /upload\n"
+                             "/setpoints <n>  /setrate <₹>  /adduser <id>  /release <id>\n"
+                             "/cleartasks  → saare tasks delete (confirm ke saath)",
                         reply_markup=admin_kb())
         return
     if can_work(tid):
@@ -1037,8 +1546,9 @@ def on_start(tid: int, frm: dict):
             tid,
             "👋 Welcome!\n\n"
             "Yahan se Instagram account lekar uska 2FA OTP log le sakte ho aur professional "
-            "banane ke baad 'Done' report kar sakte ho.\n\n"
-            "Ek time par ek hi account milega — Done karne ke baad next milega.",
+            "banane ke baad '✅ Task Done' + screenshot bhej sakte ho.\n\n"
+            "Ek time par ek hi account milega. Admin proof approve karega, phir wallet me "
+            "points add honge.",
             reply_markup=user_kb(tid),
         )
         return
@@ -1114,6 +1624,10 @@ def handle_callback(cb: dict):
             do_otp(tid, chat_id)
         elif action == "done":
             do_done(tid, chat_id)
+        elif action == "cancelproof":
+            do_cancel_proof(tid, chat_id)
+        elif action == "wallet":
+            do_wallet(tid, chat_id)
         elif action == "problem":
             do_report_problem(tid, chat_id)
         elif action == "myacc":
@@ -1138,6 +1652,25 @@ def handle_callback(cb: dict):
         elif action == "users":
             tg.answer_callback(cb_id)
             do_users(chat_id)
+        elif action == "points":
+            tg.answer_callback(cb_id)
+            do_points_setup(chat_id)
+        elif action == "wallets":
+            tg.answer_callback(cb_id)
+            do_wallets(chat_id)
+        elif action == "cleartasks":
+            tg.answer_callback(cb_id)
+            do_clear_tasks(chat_id)
+        elif action == "cleartasks2":
+            tg.answer_callback(cb_id, "Clear kar diya 🗑")
+            do_clear_tasks(chat_id, confirm=True)
+        elif action == "cancel":
+            tg.answer_callback(cb_id, "Cancel ❌")
+        elif action in ("oktask", "notask"):
+            sid = int(parts[2])
+            approve = action == "oktask"
+            tg.answer_callback(cb_id, "Approved ✅" if approve else "Rejected ❌")
+            do_review_submission(tid, chat_id, sid, approve, message_id=msg.get("message_id"))
         elif action == "upload":
             tg.answer_callback(cb_id)
             do_upload_help(chat_id)
